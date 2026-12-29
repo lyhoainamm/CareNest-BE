@@ -1,0 +1,36 @@
+# Local tools
+node_modules/
+.npm/
+.deno/
+*.log
+logs/
+
+# Environment and credentials
+.env
+.env.*
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.secret
+secrets/
+credentials.json
+.npmrc
+
+# Supabase CLI state
+.supabase/
+supabase/.temp/
+supabase/.branches/
+supabase/.cache/
+supabase/.credentials
+supabase/.env*
+!supabase/.env.example
+supabase/config.*.bak
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,168 @@
+// CareNest • PostgreSQL • auth.users có sẵn, public dự kiến.
+// Các Note mô tả điều kiện cần thực thi ở PostgreSQL, không tạo ràng buộc tự động.
+// Bật RLS, cấp quyền tối thiểu, kiểm tra cùng gia đình trên mọi đường FK.
+// Gia đình có ít nhất một thành viên. Ref không bảo đảm số con tối thiểu.
+// Quy tắc chi tiết và các điểm chưa chốt nằm trong erd.md.
+
+Table auth.users {
+  id uuid [pk, not null]
+}
+
+Table public.families {
+  id uuid [pk, not null]
+  name text [not null]
+  dissolved_at timestamptz [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+}
+
+Table public.family_members {
+  id uuid [pk, not null]
+  family_id uuid [not null]
+  user_id uuid [not null]
+  role text [not null]
+  left_at timestamptz [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+  Note: 'UNIQUE có điều kiện cho (family_id, user_id) đang hoạt động và family_id của owner đang hoạt động. Bảo đảm đúng một owner bằng giao dịch. Chỉ caregiver đang hoạt động nhận quyền. Owner cũ ở lại thành caregiver.'
+}
+
+Table public.family_invitations {
+  id uuid [pk, not null]
+  family_id uuid [not null]
+  invited_by_member_id uuid [not null]
+  elderly_profile_id uuid [null]
+  invited_role text [not null]
+  code_hash text [not null, unique]
+  created_at timestamptz [not null]
+  expires_at timestamptz [not null]
+  revoked_at timestamptz [null]
+  used_at timestamptz [null]
+  accepted_by_user_id uuid [null]
+  updated_at timestamptz [not null]
+  Note: 'Chỉ mời elderly mới bắt buộc có hồ sơ cùng gia đình. Owner chọn hồ sơ. Dùng mã hoặc QR một lần trong 24 giờ. Chỉ owner thu hồi khi chưa dùng. Đề xuất revoked_at riêng, không đồng thời có used_at. Từ chối mã và QR đã thu hồi. Nhận lời và liên kết nguyên tử.'
+}
+
+Table public.elderly_profiles {
+  id uuid [pk, not null]
+  family_id uuid [not null]
+  linked_member_id uuid [null, unique]
+  full_name text [not null]
+  birth_date date [null]
+  gender text [null]
+  photo_path text [null]
+  address text [null]
+  phone text [null]
+  blood_type text [null]
+  underlying_conditions text [null]
+  allergies text [null]
+  health_notes text [null]
+  deleted_at timestamptz [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+  Note: 'Mỗi bên liên kết 0 hoặc 1. Chỉ thành viên elderly cùng gia đình. Xóa mềm hoặc hủy liên kết dừng nhắc, hủy pending, giữ lịch sử. Khôi phục chỉ cho tương lai.'
+}
+
+Table public.care_assignments {
+  id uuid [pk, not null]
+  caregiver_member_id uuid [not null]
+  elderly_profile_id uuid [not null]
+  assigned_by_member_id uuid [not null]
+  assigned_at timestamptz [not null]
+  revoked_at timestamptz [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+  Note: 'N-N giữa caregiver và hồ sơ. UNIQUE (caregiver_member_id, elderly_profile_id) khi revoked_at trống. Thu hồi không trước assigned_at. Chỉ owner giao và thu hồi. Người nhận là caregiver đang hoạt động cùng gia đình. Thu hồi có hiệu lực ngay.'
+}
+
+Table public.medications {
+  id uuid [pk, not null]
+  elderly_profile_id uuid [not null]
+  name text [not null]
+  dosage text [not null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+}
+
+Table public.medication_schedules {
+  id uuid [pk, not null]
+  medication_id uuid [not null]
+  weekdays "smallint[]" [not null]
+  start_date date [not null]
+  end_date date [null]
+  time_zone text [not null, default: 'Asia/Ho_Chi_Minh']
+  retired_at timestamptz [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+  Note: 'Không trùng thời điểm giữa các lịch cùng thuốc. Kiểm tra cả ngày, thứ, giờ và múi giờ dưới khóa. Giữ phiên bản lịch cũ.'
+}
+
+Table public.medication_schedule_times {
+  id uuid [pk, not null]
+  schedule_id uuid [not null]
+  dose_time time [not null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+
+  indexes {
+    (schedule_id, dose_time) [unique]
+  }
+  Note: 'Lịch phải có ít nhất một giờ. Không sửa khung giờ đã có lịch sử.'
+}
+
+Table public.medication_logs {
+  id uuid [pk, not null]
+  schedule_time_id uuid [not null]
+  scheduled_at timestamptz [not null]
+  status text [not null]
+  taken_at timestamptz [null]
+  confirmed_by_member_id uuid [null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+
+  indexes {
+    (schedule_time_id, scheduled_at) [unique]
+  }
+  Note: 'Chỉ elderly liên kết xác nhận từ giờ hẹn đến hết phút thứ 60. Quá hạn chuyển missed. Đề xuất hủy bằng cách bỏ riêng pending. Chống trùng xuyên lịch theo thuốc và thời điểm.'
+}
+
+Table public.appointments {
+  id uuid [pk, not null]
+  elderly_profile_id uuid [not null]
+  scheduled_at timestamptz [not null]
+  location text [not null]
+  content text [not null]
+  status text [not null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+}
+
+Table public.care_journals {
+  id uuid [pk, not null]
+  elderly_profile_id uuid [not null]
+  author_member_id uuid [not null]
+  content text [not null]
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
+  Note: 'Owner được viết cho hồ sơ trong gia đình. Caregiver chỉ được viết cho hồ sơ được phân công. Chỉ tác giả còn quyền viết trên hồ sơ đó được sửa hoặc xóa. Không được đổi tác giả, kể cả owner cũng không được sửa bài của người khác.'
+}
+
+Ref: public.families.id < public.family_members.family_id
+Ref: auth.users.id < public.family_members.user_id
+Ref: public.families.id < public.family_invitations.family_id
+Ref: public.family_members.id < public.family_invitations.invited_by_member_id
+Ref: public.elderly_profiles.id < public.family_invitations.elderly_profile_id
+Ref: auth.users.id < public.family_invitations.accepted_by_user_id
+Ref: public.families.id < public.elderly_profiles.family_id
+Ref: public.family_members.id - public.elderly_profiles.linked_member_id
+Ref: public.elderly_profiles.id < public.medications.elderly_profile_id
+Ref: public.medications.id < public.medication_schedules.medication_id
+Ref: public.medication_schedules.id < public.medication_schedule_times.schedule_id
+Ref: public.medication_schedule_times.id < public.medication_logs.schedule_time_id
+Ref: public.family_members.id < public.medication_logs.confirmed_by_member_id
+Ref: public.elderly_profiles.id < public.appointments.elderly_profile_id
+Ref: public.elderly_profiles.id < public.care_journals.elderly_profile_id
+Ref: public.family_members.id < public.care_journals.author_member_id
+Ref: public.family_members.id < public.care_assignments.caregiver_member_id
+Ref: public.elderly_profiles.id < public.care_assignments.elderly_profile_id
+Ref: public.family_members.id < public.care_assignments.assigned_by_member_id

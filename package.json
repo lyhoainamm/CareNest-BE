@@ -1,0 +1,9 @@
+{
+  "name": "carenest-be",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Công cụ phát triển Supabase cho CareNest",
+  "devDependencies": {
+    "supabase": "2.122.1"
+  }
+}

@@ -1,0 +1,145 @@
+-- PGlite ONLY. Run migrations in an empty in-memory DB with storage.objects
+-- mapped to avatar_mock.files (bucket_id text, name text, RLS enabled,
+-- schema usage and table DML granted to anon/authenticated). Never use real objects.
+begin;
+-- Exercise the guards even if an unrelated feature has broad grants.
+create policy mock_wide on avatar_mock.files for all to anon,authenticated
+  using (true) with check (true);
+insert into avatar_mock.files values ('elderly-avatars','invalid'),('other','unrelated');
+set local role anon;
+do $$
+begin
+  if exists(select from avatar_mock.files where bucket_id='elderly-avatars')
+    or not exists(select from avatar_mock.files where bucket_id='other')
+    then raise exception 'anon or unrelated bucket'; end if;
+  begin
+    insert into avatar_mock.files values ('elderly-avatars','invalid');
+    raise exception 'anon upload';
+  exception when insufficient_privilege then null; end;
+end;
+$$;
+reset role;
+delete from avatar_mock.files;
+
+insert into auth.users(id)
+select ('33000000-0000-4000-8000-00000000000'||n)::uuid from generate_series(1,7) n;
+set local request.jwt.claim.sub='33000000-0000-4000-8000-000000000001';
+do $$
+declare
+  prefix constant text := '33000000-0000-4000-8000-00000000000';
+  a uuid := public.create_family('A');
+  b uuid := public.create_family('B');
+  m uuid;
+  p uuid;
+begin
+  perform set_config('test.a',a::text,true);
+  perform set_config('test.b',b::text,true);
+  for n in 2..6 loop
+    insert into public.family_members(family_id,user_id,role)
+      values(case when n=6 then b else a end,(prefix||n)::uuid,
+        case when n<=3 then 'elderly' else 'caregiver' end) returning id into m;
+    perform set_config('test.m'||n,m::text,true);
+    if n<=3 then
+      p := public.create_elderly_profile(a,m,'{"full_name":"E","birth_date":"1990-02-01","gender":"X"}');
+      perform set_config('test.p'||n,p::text,true);
+    end if;
+  end loop;
+
+end;
+$$;
+
+set local role authenticated;
+do $$
+declare
+  prefix constant text := '33000000-0000-4000-8000-00000000000';
+  a uuid := current_setting('test.a')::uuid;
+  b uuid := current_setting('test.b')::uuid;
+  p uuid := current_setting('test.p2')::uuid;
+  q uuid := current_setting('test.p3')::uuid;
+  m uuid := current_setting('test.m5')::uuid;
+  g uuid := current_setting('test.m4')::uuid;
+  x uuid;
+  path text := a||'/'||p||'/'||gen_random_uuid()||'.jpg';
+  next_path text := a||'/'||p||'/'||gen_random_uuid()||'.webp';
+  bad text;
+begin
+  x := public.assign_caregiver(a,p,g);
+  perform set_config('test.path',path,true);
+  if public.get_elderly_avatar(a,p) is not null then raise exception 'initial'; end if;
+  foreach bad in array array[path, replace(path,a::text,b::text), replace(path,p::text,q::text),
+    a||'/'||p||'/name.png',path||'.exe','../'||path] loop
+    begin
+      perform public.set_elderly_avatar(a,p,bad);
+      raise exception 'invalid link';
+    exception when insufficient_privilege then null; end;
+  end loop;
+  foreach bad in array array[replace(path,a::text,b::text),path||'.exe','oops',a||'/'||p||'/name.png'] loop
+    begin
+      insert into avatar_mock.files values ('elderly-avatars',bad);
+      raise exception 'invalid upload';
+    exception when insufficient_privilege then null; end;
+  end loop;
+  insert into avatar_mock.files values ('elderly-avatars',path),('elderly-avatars',next_path);
+  begin
+    perform public.set_elderly_avatar(a,q,path);
+    raise exception 'cross profile';
+  exception when insufficient_privilege then null; end;
+  perform public.set_elderly_avatar(a,p,path);
+  update avatar_mock.files set name=next_path where name=path;
+  if found then raise exception 'overwrote object'; end if;
+  delete from avatar_mock.files where name=path;
+  if found then raise exception 'deleted linked'; end if;
+  for n in 2..7 loop
+    perform set_config('request.jwt.claim.sub',prefix||n,true);
+    if exists(select from avatar_mock.files where name=path) <> (n in (2,4))
+      or exists(select from avatar_mock.files where name=next_path)
+      or (public.get_elderly_avatar(a,p) is not null) <> (n in (2,4))
+      then raise exception 'visibility %',n; end if;
+    begin
+      insert into avatar_mock.files values ('elderly-avatars',next_path);
+      raise exception 'upload';
+    exception when insufficient_privilege then null; end;
+    delete from avatar_mock.files;
+    if found then raise exception 'delete'; end if;
+    begin
+      perform public.set_elderly_avatar(a,p,null);
+      raise exception 'remove';
+    exception when insufficient_privilege then null; end;
+  end loop;
+  perform set_config('request.jwt.claim.sub',prefix||'1',true);
+  perform public.revoke_care_assignment(a,x);
+  perform set_config('request.jwt.claim.sub',prefix||'4',true);
+  if exists(select from avatar_mock.files) then raise exception 'revoked'; end if;
+  perform set_config('request.jwt.claim.sub',prefix||'1',true);
+  perform public.archive_elderly_profile(a,p);
+  if exists(select from avatar_mock.files) then raise exception 'archived'; end if;
+  perform public.restore_elderly_profile(a,p);
+  perform public.assign_caregiver(a,p,g);
+  begin
+    perform public.remove_family_member(a,g);
+    perform set_config('request.jwt.claim.sub',prefix||'4',true);
+    if exists(select from avatar_mock.files) then raise exception 'removed'; end if;
+    raise sqlstate 'ZZ001';
+  exception when sqlstate 'ZZ001' then null; end;
+  begin
+    perform set_config('request.jwt.claim.sub',prefix||'2',true);
+    perform public.leave_family(a);
+    if exists(select from avatar_mock.files) then raise exception 'left'; end if;
+    raise sqlstate 'ZZ001';
+  exception when sqlstate 'ZZ001' then null; end;
+  perform public.transfer_family_ownership(a,g);
+  if exists(select from avatar_mock.files) then raise exception 'former owner'; end if;
+  perform set_config('request.jwt.claim.sub',prefix||'4',true);
+  if public.set_elderly_avatar(a,p,next_path) is distinct from path then raise exception 'replace'; end if;
+  delete from avatar_mock.files where name=path;
+  if not found then raise exception 'cleanup'; end if;
+  if public.set_elderly_avatar(a,p,null) is distinct from next_path
+    then raise exception 'detach'; end if;
+  perform public.set_elderly_avatar(a,p,next_path);
+  perform public.dissolve_family(a);
+  if exists(select from avatar_mock.files) then raise exception 'dissolved'; end if;
+end;
+$$;
+reset role;
+set constraints all immediate;
+rollback;

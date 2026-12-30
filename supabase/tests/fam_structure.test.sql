@@ -58,10 +58,12 @@ begin
     raise exception 'cross-family invitation';
   exception when foreign_key_violation then null; end;
   begin
-    insert into public.family_invitations(family_id,invited_by_member_id,invited_role,code_hash)
-      values(a,m,'elderly',repeat('a',64));
-    raise exception 'elderly without profile';
+    insert into public.family_invitations(family_id,invited_by_member_id,invited_role,code_hash,elderly_profile_id)
+      values(a,m,'elderly',repeat('a',64),gen_random_uuid());
+    raise exception 'invitation prelinked to profile';
   exception when check_violation then null; end;
+  insert into public.family_invitations(family_id,invited_by_member_id,invited_role,code_hash)
+    values(a,m,'elderly',repeat('c',64));
   begin
     insert into public.family_invitations(family_id,invited_by_member_id,invited_role,code_hash)
       values(a,m,'caregiver','012345');

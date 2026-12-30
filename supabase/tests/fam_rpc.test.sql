@@ -7,7 +7,8 @@ insert into auth.users (id, raw_user_meta_data) values
   ('10000000-0000-4000-8000-000000000001', '{"full_name":"A"}'),
   ('10000000-0000-4000-8000-000000000002', '{"full_name":"B","role":"owner"}'),
   ('10000000-0000-4000-8000-000000000003', '{"full_name":"C"}'),
-  ('10000000-0000-4000-8000-000000000004', '{"full_name":"D"}');
+  ('10000000-0000-4000-8000-000000000004', '{"full_name":"D"}'),
+  ('10000000-0000-4000-8000-000000000005', '{"full_name":"E"}');
 
 create temp table ctx (a uuid, b uuid, owner_a uuid, member_b uuid, member_c uuid);
 grant select on ctx to authenticated;
@@ -157,7 +158,7 @@ declare
   invitation record;
   revoked record;
   fresh record;
-  u text := '10000000-0000-4000-8000-000000000003';
+  u text := '10000000-0000-4000-8000-000000000005';
   owner_id text := auth.uid()::text;
   joined uuid;
 begin
@@ -220,7 +221,10 @@ do $$
 declare x record;
 begin
   select * into strict x from ctx;
-  perform public.change_member_role(x.a, x.member_c, 'caregiver');
+  begin
+    perform public.change_member_role(x.a, x.member_c, 'caregiver');
+    raise exception 'elderly changed role without leaving';
+  exception when check_violation then null; end;
   perform public.remove_family_member(x.a, x.member_c);
   perform public.transfer_family_ownership(x.a, x.member_b);
   if not exists (select from public.list_my_families() where family_id = x.a and role = 'caregiver')

@@ -2,7 +2,6 @@
 import { emitKeypressEvents } from 'node:readline';
 import { stdin, stdout } from 'node:process';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 
 const url = process.env.SUPABASE_URL?.trim().replace(/\/$/, '');
@@ -84,7 +83,7 @@ function png(red) {
 }
 
 async function request(token, path, method = 'GET', data) {
-  const headers = { apikey: key, 'Cache-Control': 'no-cache' };
+  const headers = { apikey: key };
   if (token) headers.Authorization = 'Bearer ' + token;
   const binary = Buffer.isBuffer(data);
   if (data !== undefined) headers['Content-Type'] = binary ? 'image/png' : 'application/json';
@@ -186,14 +185,57 @@ async function run(accounts) {
     check(await rpc(t, 'accept_family_invitation', { p_code: invite.code }) === family);
     return member(t, role);
   }
+  const edge = t => request(t, '/functions/v1/elderly-avatar?family_id=' + family + '&profile_id=' + profile);
+  function noStore(r) {
+    const controls = r.headers.get('cache-control')?.toLowerCase().split(/,\s*/);
+    return ['private', 'no-store', 'max-age=0'].every(item => controls?.includes(item));
+  }
+  function image(r, data) {
+    return r.status === 200 && noStore(r) && r.headers.get('content-type')?.split(';')[0] === 'image/png'
+      && r.bytes.equals(data);
+  }
+  function hidden(r) {
+    if (r.status !== 404 || !noStore(r)) return false;
+    try { return JSON.parse(r.bytes.toString()).error === 'avatar_unavailable'; }
+    catch { return false; }
+  }
   async function read(t, path, data) {
-    const r = await download(t, path);
-    check(r.status === 200 && r.bytes.equals(data), 'Sai nội dung ảnh · HTTP ' + r.status);
+    check(await avatar() === path);
+    const r = await edge(t);
+    check(image(r, data), 'Sai PNG hoặc Cache-Control · HTTP ' + r.status);
   }
   async function blocked(t, path, data) {
-    denied(await download(t, path), true);
+    const r = await edge(t);
+    check(t ? hidden(r) : r.status === 401, 'Edge không chặn đúng · HTTP ' + r.status);
     await read(A, path, data);
     if (t) await families(t);
+  }
+  async function direct(t, path) {
+    const root = '/storage/v1/';
+    const file = 'elderly-avatars/' + path;
+    const probes = [
+      download(t, path),
+      request(t, root + 'object/authenticated/' + file),
+      request(t, root + 'render/image/authenticated/' + file + '?width=64'),
+      request(t, root + 'object/sign/' + file, 'POST', { expiresIn: 60 }),
+    ];
+    for (const result of await Promise.all(probes)) denied(result, true);
+    // The public route can hide the entire private bucket. Verify the exact
+    // path independently through owner LIST and the authorized Edge read.
+    const publicRead = await request(t, root + 'object/public/' + file);
+    if ([400, 404].includes(publicRead.status) &&
+        (publicRead.json?.code === 'NoSuchBucket' || publicRead.json?.message === 'Bucket not found')) {
+      check(await listed(path));
+    } else denied(publicRead, true);
+    const batch = await request(t, root + 'object/sign/elderly-avatars', 'POST',
+      { paths: [path], expiresIn: 60 });
+    if (!batch.ok) denied(batch, true);
+    else {
+      const [row] = Array.isArray(batch.json) ? batch.json : [];
+      check(batch.json?.length === 1 && row?.path === path && !row.signedURL && !row.signedUrl
+        && /^(object not found|access denied|the resource was not found|either the object does not exist or you do not have access to it)$/i.test(row.error),
+        'Chưa xác nhận chặn ký hàng loạt');
+    }
   }
   async function listed(path) {
     const split = path.lastIndexOf('/');
@@ -207,13 +249,14 @@ async function run(accounts) {
     return false;
   }
   async function diagnoseRevocation(path, pngBytes) {
-    // Same JWT and original URL. The nonce is a separate control, never a retry.
+    // Identical URL and JWT, once per user. Collect all controls even if one fails.
     const probes = [
       ['B · get_elderly_avatar', call(B, 'get_elderly_avatar', ids()), 'rpc'],
       ['B · get_elderly_profile', call(B, 'get_elderly_profile', ids()), 'rpc'],
-      ['B · URL cũ', download(B, path), 'blocked'],
-      ['B · cacheNonce mới', download(B, path + '?cacheNonce=' + randomUUID()), 'blocked'],
-      ['A · đối chứng', download(A, path), 'owner'],
+      ['B · Edge URL cũ', edge(B), 'blocked'],
+      ['A · Edge', edge(A), 'allowed'],
+      ['C · Edge', edge(C), 'allowed'],
+      ['B · Storage', download(B, path), 'direct'],
     ];
     const results = await Promise.allSettled(probes.map(([, response]) => response));
     const failures = [];
@@ -227,7 +270,8 @@ async function run(accounts) {
       const matches = r.bytes.equals(pngBytes);
       const rpcNull = r.status === 200 && r.json === null;
       const valid = type === 'rpc' ? rpcNull
-        : type === 'owner' ? r.status === 200 && matches
+        : type === 'allowed' ? image(r, pngBytes)
+        : type === 'blocked' ? hidden(r)
         : !matches && (forbidden(r) || missing(r));
       if (!valid) failures.push(label);
 
@@ -262,25 +306,10 @@ async function run(accounts) {
       check(r.json.length === 1 && r.json[0]?.name === path,
         'DELETE chưa xác nhận đúng object');
     }
-    // Repeat only reads. A cached image or delayed listing must never trigger another DELETE.
-    const waits = [0, 250, 750, 1500];
-    for (const [i, ms] of waits.entries()) {
-      if (ms) await delay(ms);
-      const r = await observe('GET #' + (i + 1), download(A, path + '?verify=' + randomUUID()));
-      const absent = missing(r) && !forbidden(r) &&
-        [r.json?.statusCode, r.json?.status].every(v => v == null || [400, 404].includes(Number(v))) &&
-        [r.json?.code, r.json?.error].every(v => v == null ||
-          /^(NoSuchKey|not[ _]?found|object not found|404)$/i.test(v));
-      check(absent || r.status === 200, 'GET không xác định · HTTP ' + r.status);
-      const remains = await listed(path);
-      if (absent && !remains) {
-        await member(A, 'owner');
-        objects.delete(path);
-        if (!present) console.log('Dọn · ảnh đã vắng mặt trước khi kiểm tra');
-        return;
-      }
-      if (i === waits.length - 1) throw new CheckError(remains ? 'LIST vẫn thấy object' : 'GET vẫn trả HTTP 200');
-    }
+    // Direct downloads are denied even before deletion. Verify via owner LIST.
+    check(!await listed(path), 'LIST vẫn thấy object');
+    await member(A, 'owner');
+    objects.delete(path);
   }
   async function revoke() {
     await rpc(A, 'revoke_care_assignment', { ...scope(), p_assignment_id: assignment });
@@ -347,17 +376,24 @@ async function run(accounts) {
       assigning = false;
       await read(B, first, one);
     });
+    for (const [label, token] of [['A', A], ['B', B], ['C', C]]) {
+      await test(label + ' bị chặn Storage trực tiếp, transform và ký URL', async () => {
+        await direct(token, first);
+        await read(token, first, one);
+      });
+    }
     await test('A tải ảnh thứ hai, chưa gắn', async () => {
       objects.add(second);
       success(await upload(A, second, two));
-      await read(A, second, two);
+      check(await listed(second));
+      await read(A, first, one);
     });
     for (const [label, t] of [['B', B], ['C', C]]) {
       await test(label + ' bị chặn tải lên, ghi đè và đổi liên kết', async () => {
         const probe = path();
         objects.add(probe);
         denied(await upload(t, probe, two));
-        check(missing(await download(A, probe)));
+        check(!await listed(probe));
         objects.delete(probe);
         denied(await upload(t, first, two, 'PUT'), true);
         await read(A, first, one);
@@ -372,12 +408,16 @@ async function run(accounts) {
           const r = await remove(t, file);
           if (r.ok) check(Array.isArray(r.json) && !r.json.length);
           else denied(r, true);
-          await read(A, file, bytes);
+          check(await listed(file));
+          if (file === first) await read(A, file, bytes);
         }
         await read(t, first, one);
       });
     }
-    await test('Không đăng nhập bị chặn', () => blocked(null, first, one));
+    await test('Không đăng nhập bị chặn', async () => {
+      await blocked(null, first, one);
+      denied(await download(null, first), true);
+    });
     await test('A bị chặn đường dẫn sai', async () => {
       const bad = path().replace('/' + profile + '/', '/');
       objects.add(bad);
@@ -398,6 +438,7 @@ async function run(accounts) {
     await test('A gỡ và xóa ảnh cuối', async () => {
       check(await avatar() === second);
       await detach();
+      check(hidden(await edge(A)), 'Edge vẫn trả ảnh sau khi gỡ');
       await erase(second);
     });
   } catch {

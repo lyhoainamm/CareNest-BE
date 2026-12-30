@@ -73,6 +73,7 @@ begin
       raise exception 'invalid link';
     exception when insufficient_privilege then null; end;
   end loop;
+  perform set_config('test.operation','storage.object.upload',true);
   foreach bad in array array[replace(path,a::text,b::text),path||'.exe','oops',a||'/'||p||'/name.png'] loop
     begin
       insert into avatar_mock.files values ('elderly-avatars',bad);
@@ -85,20 +86,35 @@ begin
     raise exception 'cross profile';
   exception when insufficient_privilege then null; end;
   perform public.set_elderly_avatar(a,p,path);
+  foreach bad in array array['storage.object.sign','storage.object.sign_many','storage.object.copy',
+      'storage.object.move','storage.object.get_authenticated','storage.render.image_authenticated',''] loop
+    perform set_config('test.operation',bad,true);
+    if exists(select from avatar_mock.files) then raise exception 'direct read %',bad; end if;
+  end loop;
+  perform set_config('test.operation','storage.object.sign_upload_url',true);
+  begin
+    insert into avatar_mock.files values ('elderly-avatars',next_path);
+    raise exception 'signed upload';
+  exception when insufficient_privilege then null; end;
+  perform set_config('test.operation','storage.object.list',true);
+  if (select count(*) from avatar_mock.files) <> 2 then raise exception 'owner list'; end if;
   update avatar_mock.files set name=next_path where name=path;
   if found then raise exception 'overwrote object'; end if;
+  perform set_config('test.operation','storage.object.delete_many',true);
   delete from avatar_mock.files where name=path;
   if found then raise exception 'deleted linked'; end if;
   for n in 2..7 loop
     perform set_config('request.jwt.claim.sub',prefix||n,true);
-    if exists(select from avatar_mock.files where name=path) <> (n in (2,4))
+    if exists(select from avatar_mock.files where name=path)
       or exists(select from avatar_mock.files where name=next_path)
       or (public.get_elderly_avatar(a,p) is not null) <> (n in (2,4))
       then raise exception 'visibility %',n; end if;
+    perform set_config('test.operation','storage.object.upload',true);
     begin
       insert into avatar_mock.files values ('elderly-avatars',next_path);
       raise exception 'upload';
     exception when insufficient_privilege then null; end;
+    perform set_config('test.operation','storage.object.delete_many',true);
     delete from avatar_mock.files;
     if found then raise exception 'delete'; end if;
     begin
@@ -109,35 +125,36 @@ begin
   perform set_config('request.jwt.claim.sub',prefix||'1',true);
   perform public.revoke_care_assignment(a,x);
   perform set_config('request.jwt.claim.sub',prefix||'4',true);
-  if exists(select from avatar_mock.files) then raise exception 'revoked'; end if;
+  if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'revoked'; end if;
   perform set_config('request.jwt.claim.sub',prefix||'1',true);
   perform public.archive_elderly_profile(a,p);
-  if exists(select from avatar_mock.files) then raise exception 'archived'; end if;
+  if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'archived'; end if;
   perform public.restore_elderly_profile(a,p);
   perform public.assign_caregiver(a,p,g);
   begin
     perform public.remove_family_member(a,g);
     perform set_config('request.jwt.claim.sub',prefix||'4',true);
-    if exists(select from avatar_mock.files) then raise exception 'removed'; end if;
+    if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'removed'; end if;
     raise sqlstate 'ZZ001';
   exception when sqlstate 'ZZ001' then null; end;
   begin
     perform set_config('request.jwt.claim.sub',prefix||'2',true);
     perform public.leave_family(a);
-    if exists(select from avatar_mock.files) then raise exception 'left'; end if;
+    if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'left'; end if;
     raise sqlstate 'ZZ001';
   exception when sqlstate 'ZZ001' then null; end;
   perform public.transfer_family_ownership(a,g);
-  if exists(select from avatar_mock.files) then raise exception 'former owner'; end if;
+  if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'former owner'; end if;
   perform set_config('request.jwt.claim.sub',prefix||'4',true);
   if public.set_elderly_avatar(a,p,next_path) is distinct from path then raise exception 'replace'; end if;
+  perform set_config('test.operation','storage.object.delete_many',true);
   delete from avatar_mock.files where name=path;
   if not found then raise exception 'cleanup'; end if;
   if public.set_elderly_avatar(a,p,null) is distinct from next_path
     then raise exception 'detach'; end if;
   perform public.set_elderly_avatar(a,p,next_path);
   perform public.dissolve_family(a);
-  if exists(select from avatar_mock.files) then raise exception 'dissolved'; end if;
+  if exists(select from avatar_mock.files) or public.get_elderly_avatar(a,p) is not null then raise exception 'dissolved'; end if;
 end;
 $$;
 reset role;
